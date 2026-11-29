@@ -1114,6 +1114,151 @@ async def establish_sshx_session(container_name: str, node_id: int, retries: int
     logger.warning(f"SSHX: no link found for {container_name} after {retries} attempts")
     return None
 
+# ---------------------------------------------------------------------------
+# Tailscale login flow (manage panel -> 🛡️ Tailscale)
+#   1. installs Tailscale inside the VPS:  curl -fsSL https://tailscale.com/install.sh | sh
+#   2. runs `tailscale up` and shows the login link to the user
+#   3. user logs in in the browser, then presses ✅ Done
+#   4. bot runs the root-enable script + sets the root password the user chose
+#   5. bot sends Tailscale IP + username + password
+# ---------------------------------------------------------------------------
+TAILSCALE_LOG_PATH = "/root/.tailscale_up.log"
+TAILSCALE_ROOT_SCRIPT_URL = "https://raw.githubusercontent.com/JishnuTheGamer/Vps/refs/heads/main/cd/root"
+TAILSCALE_PASSWORD_RE = re.compile(r'^[A-Za-z0-9@#%^_+=.,:\-]{6,64}$')
+
+def parse_tailscale_link(log_text: str) -> Optional[str]:
+    """Extracts the https://login.tailscale.com/a/<id> auth link from `tailscale up` output."""
+    if not log_text:
+        return None
+    match = re.search(r'https://login\.tailscale\.com/a/[A-Za-z0-9]+', log_text)
+    return match.group(0) if match else None
+
+async def get_tailscale_ip(container_name: str, node_id: int) -> Optional[str]:
+    ok, out = await _lxc_sh(container_name, node_id, "tailscale ip -4 2>/dev/null | head -1", timeout=30)
+    out = (out or "").strip()
+    return out if ok and re.fullmatch(r'\d+\.\d+\.\d+\.\d+', out) else None
+
+async def establish_tailscale_login(container_name: str, node_id: int, retries: int = 8, wait_seconds: int = 3):
+    """Installs Tailscale (if needed), starts tailscaled and `tailscale up`.
+    Returns (login_link, ip, error). ip is set (and link None) if the VPS is already logged in.
+    On failure returns (None, None, "<error text>")."""
+    ok, out = await _lxc_sh(
+        container_name, node_id,
+        "command -v curl >/dev/null 2>&1 || (DEBIAN_FRONTEND=noninteractive apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates)",
+        timeout=240)
+    ok, out = await _lxc_sh(
+        container_name, node_id,
+        "command -v tailscale >/dev/null 2>&1 || curl -fsSL https://tailscale.com/install.sh | sh",
+        timeout=300)
+    if not ok:
+        logger.error(f"Tailscale: install failed in {container_name}: {out}")
+        return None, None, f"Install failed: {out}"
+    # make sure the daemon runs (systemd first, plain background process as fallback)
+    await _lxc_sh(
+        container_name, node_id,
+        "systemctl enable --now tailscaled 2>/dev/null || true; sleep 2; "
+        "pgrep -x tailscaled >/dev/null || (setsid nohup tailscaled > /var/log/tailscaled.log 2>&1 < /dev/null & disown); sleep 2",
+        timeout=60)
+    ip = await get_tailscale_ip(container_name, node_id)
+    if ip:
+        return None, ip, ""
+    await _lxc_sh(container_name, node_id, f"pkill -x tailscale >/dev/null 2>&1; rm -f {TAILSCALE_LOG_PATH}; true", timeout=30)
+    ok, out = await _lxc_sh(
+        container_name, node_id,
+        f"setsid nohup tailscale up > {TAILSCALE_LOG_PATH} 2>&1 < /dev/null & disown",
+        timeout=30)
+    if not ok:
+        logger.error(f"Tailscale: `tailscale up` failed to start in {container_name}: {out}")
+        return None, None, f"tailscale up failed: {out}"
+    last_log = ""
+    for _ in range(retries):
+        await asyncio.sleep(wait_seconds)
+        ok, log_output = await _lxc_sh(container_name, node_id, f"cat {TAILSCALE_LOG_PATH}", timeout=30)
+        link = parse_tailscale_link(log_output if ok else "")
+        if link:
+            return link, None, ""
+        last_log = (log_output or "").strip() if ok else f"could not read log: {log_output}"
+    logger.warning(f"Tailscale: no login link for {container_name} after {retries} attempts")
+    return None, None, f"No login link found. tailscale up output:\n{last_log or '(empty)'}"
+
+class TailscalePasswordModal(discord.ui.Modal, title="Tailscale VPS - Root Password"):
+    password_input = discord.ui.TextInput(
+        label="Root password you want",
+        placeholder="6-64 chars: letters, numbers and @ # % ^ _ + = . , : -",
+        min_length=6, max_length=64)
+
+    def __init__(self, container_name: str, node_id: int, vps: dict, allowed_ids: set):
+        super().__init__()
+        self.container_name = container_name
+        self.node_id = node_id
+        self.vps = vps
+        self.allowed_ids = allowed_ids
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        password = self.password_input.value.strip()
+        if not TAILSCALE_PASSWORD_RE.match(password):
+            await interaction.followup.send(embed=create_error_embed(
+                "Invalid Password",
+                "Use 6-64 characters: letters, numbers and `@ # % ^ _ + = . , : -` only. Press ✅ Done and try again."), ephemeral=True)
+            return
+        cn, nid = self.container_name, self.node_id
+        ip = await get_tailscale_ip(cn, nid)
+        if not ip:
+            await interaction.followup.send(embed=create_error_embed(
+                "Tailscale Not Connected Yet",
+                "The VPS is not logged in to Tailscale yet. Open the login link, finish the login in your browser, then press ✅ Done again."), ephemeral=True)
+            return
+        await interaction.followup.send(embed=create_info_embed(
+            "🛡️ Tailscale Setup", "Login detected! Running root setup, this can take up to a minute..."), ephemeral=True)
+        # command 1:  bash <(curl -s <root script>)
+        ok, out = await _lxc_sh(
+            cn, nid,
+            f"curl -fsS {TAILSCALE_ROOT_SCRIPT_URL} -o /tmp/ts_root.sh && bash /tmp/ts_root.sh < /dev/null; rm -f /tmp/ts_root.sh",
+            timeout=300)
+        script_out = out
+        if not ok:
+            logger.warning(f"Tailscale root script failed in {cn}: {out}")
+        # command 2:  sudo passwd root  (non-interactive, + make sure SSH password login works)
+        try:
+            await ensure_ssh_password_login(cn, nid, password)
+        except Exception as e:
+            await interaction.followup.send(embed=create_error_embed("Password Failed", f"```error,\n{str(e)[:1500]}\n```"), ephemeral=True)
+            return
+        self.vps['root_password'] = password
+        save_vps_data()
+        result = create_success_embed("🛡️ Tailscale Ready", f"VPS `{cn}` is connected to Tailscale.")
+        add_field(result, "🔑 Login", f"**IP:** `{ip}`\n**Username:** `root`\n**Password:** `{password}`\n\n```ssh root@{ip}```", False)
+        add_field(result, "ℹ️ Note", "Your device must also be logged in to the same Tailscale account to reach this IP.", False)
+        if not ok:
+            add_field(result, "⚠️ Warning", f"The root script reported an error, but the password was set.\n```error,\n{(script_out or 'unknown')[:900]}\n```", False)
+        add_field(result, "⚠️ Security", "These details are private. Do not share them.", False)
+        try:
+            await interaction.user.send(embed=result)
+            await interaction.followup.send(embed=create_success_embed("Done", "Check your DMs for the IP, username and password!"), ephemeral=True)
+        except discord.Forbidden:
+            await interaction.followup.send(embed=result, ephemeral=True)
+
+class TailscaleDoneView(discord.ui.View):
+    """Shows [Open Login Link] + [✅ Done] under the Tailscale login embed."""
+    def __init__(self, link: Optional[str], container_name: str, node_id: int, vps: dict, allowed_ids: set):
+        super().__init__(timeout=1800)
+        self.container_name = container_name
+        self.node_id = node_id
+        self.vps = vps
+        self.allowed_ids = allowed_ids
+        if link:
+            self.add_item(discord.ui.Button(label="🔗 Open Login Link", style=discord.ButtonStyle.link, url=link))
+        done = discord.ui.Button(label="✅ Done", style=discord.ButtonStyle.success)
+        done.callback = self.done_callback
+        self.add_item(done)
+
+    async def done_callback(self, interaction: discord.Interaction):
+        if interaction.user.id not in self.allowed_ids:
+            await interaction.response.send_message(embed=create_error_embed("Access Denied", "This is not your VPS!"), ephemeral=True)
+            return
+        await interaction.response.send_modal(TailscalePasswordModal(self.container_name, self.node_id, self.vps, self.allowed_ids))
+
 # Get or create VPS role
 async def get_or_create_vps_role(guild):
     global VPS_USER_ROLE_ID
@@ -2122,6 +2267,9 @@ class ManageView(discord.ui.View):
             changepass_button = discord.ui.Button(label="🔐 Change Password", style=discord.ButtonStyle.danger)
             changepass_button.callback = lambda inter: self.action_callback(inter, 'changepass')
             self.add_item(changepass_button)
+            tailscale_button = discord.ui.Button(label="🛡️ Tailscale", style=discord.ButtonStyle.primary)
+            tailscale_button.callback = lambda inter: self.action_callback(inter, 'tailscale')
+            self.add_item(tailscale_button)
             reconnect_button = discord.ui.Button(label="🔌 Reconnect Tunnel", style=discord.ButtonStyle.primary)
             reconnect_button.callback = lambda inter: self.action_callback(inter, 'reconnect_tunnel')
             self.add_item(reconnect_button)
@@ -2365,6 +2513,29 @@ class ManageView(discord.ui.View):
                     await interaction.followup.send(embed=dm_embed, ephemeral=True)
             except Exception as e:
                 await interaction.followup.send(embed=create_error_embed("SSHX Error", str(e)), ephemeral=True)
+        elif action == 'tailscale':
+            if suspended:
+                await interaction.followup.send(embed=create_error_embed("Access Denied", "Cannot access suspended VPS."), ephemeral=True)
+                return
+            if target_vps.get('status') != 'running':
+                await interaction.followup.send(embed=create_error_embed("VPS Not Running", "Start the VPS first, then use Tailscale."), ephemeral=True)
+                return
+            await interaction.followup.send(embed=create_info_embed("🛡️ Tailscale", "Installing Tailscale and starting login, this can take up to a minute..."), ephemeral=True)
+            try:
+                link, ts_ip, ts_err = await establish_tailscale_login(container_name, node_id)
+                if not link and not ts_ip:
+                    await interaction.followup.send(embed=create_error_embed("Tailscale Failed", f"```error,\n{(ts_err or 'unknown error')[:1500]}\n```\nMake sure the VPS is running (try 🔁 Restart once so /dev/net/tun exists) and try again."), ephemeral=True)
+                    return
+                allowed = {interaction.user.id, int(self.owner_id)}
+                view = TailscaleDoneView(link, container_name, node_id, target_vps, allowed)
+                if link:
+                    embed = create_info_embed("🛡️ Tailscale Login", f"Open this link, log in to Tailscale, then press **✅ Done**.\nOn mobile: long-press the link below to copy it.")
+                    add_field(embed, "🔗 Login Link", f"```{link}```", False)
+                else:
+                    embed = create_info_embed("🛡️ Tailscale Already Connected", f"This VPS is already logged in (IP `{ts_ip}`). Press **✅ Done** to run the root setup and set a password.")
+                await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+            except Exception as e:
+                await interaction.followup.send(embed=create_error_embed("Tailscale Error", f"```error,\n{str(e)[:1500]}\n```"), ephemeral=True)
         elif action == 'changepass':
             try:
                 new_password = generate_password()
