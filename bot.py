@@ -711,6 +711,15 @@ def _add_logo_file(kw):
         files.append(discord.File(_LOGO_PATH, filename='logo.png'))
     kw['files'] = files
 
+def _add_logo_attachment(kw, msg=None):
+    """Edit variant: discord.py edit calls have no `files=` argument, they take `attachments=[...]`
+    (which REPLACES the attachments, so the existing ones are passed again)."""
+    if 'attachments' in kw and any(getattr(a, 'filename', None) == 'logo.png' for a in (kw['attachments'] or [])):
+        return
+    atts = list(kw.get('attachments') if kw.get('attachments') is not None else (getattr(msg, 'attachments', None) or []))
+    atts.append(discord.File(_LOGO_PATH, filename='logo.png'))
+    kw['attachments'] = atts
+
 def _logo_wrap(orig, existing_msg=None):
     """existing_msg(self) -> message being edited (skip re-attaching if it already carries the logo)."""
     async def wrapper(self, *args, **kw):
@@ -718,7 +727,10 @@ def _logo_wrap(orig, existing_msg=None):
             if BOT_IMAGE_URL == _LOGO_REF and _embeds_use_logo(kw):
                 msg = existing_msg(self) if existing_msg else None
                 if not (msg is not None and _has_logo_attachment(msg)):
-                    _add_logo_file(kw)
+                    if existing_msg:
+                        _add_logo_attachment(kw, msg)   # editing: use attachments=, never files=
+                    else:
+                        _add_logo_file(kw)
         except Exception as e:
             logger.warning(f"logo attach skipped: {e}")
         return await orig(self, *args, **kw)
@@ -745,6 +757,24 @@ def _install_logo_patches():
         logging.getLogger('bvm').warning(f"logo patches not installed: {e}")
 
 _install_logo_patches()
+
+# Every button / dropdown / modal error used to end as Discord's silent "didn't respond in time".
+# Now the traceback goes to the console and the user gets an answer (admins also see the reason).
+async def _view_on_error(self, interaction, error, item):
+    logger.error(f"View error in {type(self).__name__} / {type(item).__name__}: {error!r}", exc_info=error)
+    try:
+        detail = ""
+        if is_admin_id(interaction.user.id):
+            detail = f"\n```{type(error).__name__}: {str(error)[:600]}```"
+        embed = create_error_embed("Menu Error", "Something went wrong with this button/menu. Please try again." + detail)
+        if interaction.response.is_done():
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+    except Exception:
+        pass
+
+discord.ui.View.on_error = _view_on_error
 
 # Embed creation functions
 def create_embed(title, description="", color=0x1a1a1a, bot_name=None):
@@ -1255,6 +1285,10 @@ async def establish_tailscale_login(container_name: str, node_id: int, retries: 
     """Installs Tailscale (if needed), starts tailscaled and `tailscale up`.
     Returns (login_link, ip, error). ip is set (and link None) if the VPS is already logged in.
     On failure returns (None, None, "<error text>")."""
+    net_problem = await ensure_vps_internet(container_name, node_id)
+    if net_problem:
+        logger.error(f"Tailscale: {container_name}: {net_problem}")
+        return None, None, net_problem
     ok, out = await _lxc_sh(
         container_name, node_id,
         "command -v curl >/dev/null 2>&1 || (DEBIAN_FRONTEND=noninteractive apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates)",
@@ -1870,8 +1904,15 @@ async def on_command_error(ctx, error):
     elif isinstance(error, discord.NotFound):
         await ctx.send(embed=create_error_embed("Error", "The requested resource was not found. Please try again."))
     else:
-        logger.error(f"Command error: {error}")
-        await ctx.send(embed=create_error_embed("System Error", "An unexpected error occurred. Support has been notified."))
+        logger.error(f"Command error in '{getattr(ctx.command, 'qualified_name', '?')}': {error!r}", exc_info=error)
+        detail = ""
+        try:
+            if is_admin_id(ctx.author.id):   # admins see the real reason, normal users only the generic text
+                cause = getattr(error, 'original', error)
+                detail = f"\n\n```{type(cause).__name__}: {str(cause)[:600]}```"
+        except Exception:
+            pass
+        await ctx.send(embed=create_error_embed("System Error", "An unexpected error occurred. Support has been notified." + detail))
 
 # Bot commands
 @bot.command(name='ping')
@@ -2602,7 +2643,9 @@ class ManageView(discord.ui.View):
                 sshx_link = await establish_sshx_session(container_name, node_id)
                 pinggy_address = target_vps.get('pinggy_address')
                 if not sshx_link and not pinggy_address:
-                    await interaction.followup.send(embed=create_error_embed("SSHX Failed", "Could not create an SSHX link and there is no SSH tunnel. Make sure the VPS is running and try again."), ephemeral=True)
+                    net_problem = await ensure_vps_internet(container_name, node_id)
+                    extra = f"\n\n⚠️ **Reason:** {net_problem}" if net_problem else ""
+                    await interaction.followup.send(embed=create_error_embed("SSHX Failed", "Could not create an SSHX link and there is no SSH tunnel. Make sure the VPS is running and try again." + extra), ephemeral=True)
                     return
                 dm_embed = create_success_embed("🌐 SSH + SSHX Access", f"Access details for VPS `{container_name}`")
                 if pinggy_address:
@@ -3269,7 +3312,31 @@ async def _lxc_sh(container_name: str, node_id: int, cmd: str, timeout: int = 60
         out = await execute_lxc(container_name, f'exec {container_name} -- bash -c "{cmd}"', node_id=node_id, timeout=timeout)
         return True, (out if isinstance(out, str) else "").strip()
     except Exception as e:
-        return False, str(e)[:200]
+        # keep the END of the message: the real stderr is there, the head is only "Command: lxc exec ..." noise
+        text = str(e)
+        return False, (text if len(text) <= 600 else "..." + text[-600:])
+
+async def ensure_vps_internet(container_name: str, node_id: int) -> Optional[str]:
+    """Checks that the VPS can reach the internet (needed by Tailscale / SSHX / Pinggy installs).
+    Repairs broken DNS automatically. Returns None if everything works, else a readable problem text."""
+    ok, out = await _lxc_sh(container_name, node_id, "getent hosts tailscale.com >/dev/null 2>&1 && echo dns-ok || echo dns-fail", timeout=30)
+    if ok and "dns-ok" in out:
+        return None
+    ok, out = await _lxc_sh(container_name, node_id, "timeout 5 bash -c 'echo > /dev/tcp/1.1.1.1/443' >/dev/null 2>&1 && echo net-ok || echo net-fail", timeout=30)
+    if not ok:
+        return f"Could not run commands inside the VPS: {out}"
+    if "net-ok" not in out:
+        return ("The VPS has NO outbound internet (cannot reach 1.1.1.1). This is a host network problem, not a bot problem: "
+                "check `sysctl net.ipv4.ip_forward` (must be 1), the lxdbr0 NAT (`lxc network show lxdbr0` -> ipv4.nat: \"true\") "
+                "and that your firewall (ufw/iptables/docker) allows FORWARD from lxdbr0.")
+    # internet works but DNS does not -> write public resolvers and test again
+    await _lxc_sh(container_name, node_id,
+                  "rm -f /etc/resolv.conf; printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n' > /etc/resolv.conf", timeout=30)
+    ok, out = await _lxc_sh(container_name, node_id, "getent hosts tailscale.com >/dev/null 2>&1 && echo dns-ok || echo dns-fail", timeout=30)
+    if ok and "dns-ok" in out:
+        logger.info(f"DNS repaired inside {container_name}")
+        return None
+    return "The VPS has internet but DNS does not work (even after setting 1.1.1.1 / 8.8.8.8 in /etc/resolv.conf). Check systemd-resolved inside the VPS."
 
 async def ensure_ssh_password_login(container_name: str, node_id: int, root_password: Optional[str] = None) -> Dict[str, Any]:
     """Makes sure root can log in over SSH with a password - also through the Tailscale IP.
@@ -6362,7 +6429,11 @@ async def health_cmd(ctx):
     add_field(embed, "Network", net_text, False)
     up = get_host_uptime_seconds()
     add_field(embed, "Uptime", f"Host: {format_duration(up) if up is not None else 'Unknown'}\nBot: {format_duration(get_bot_uptime_seconds())}", True)
-    add_field(embed, "Discord Latency", f"{round(bot.latency * 1000)} ms", True)
+    try:
+        discord_ping = f"{round(bot.latency * 1000)} ms"
+    except Exception:   # bot.latency is NaN/inf while the gateway is (re)connecting
+        discord_ping = "Unknown"
+    add_field(embed, "Discord Latency", discord_ping, True)
     await msg.edit(embed=embed)
 
 # ---------------------------------------------------------------- !node-health
