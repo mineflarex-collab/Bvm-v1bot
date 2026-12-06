@@ -23,7 +23,8 @@ import glob
 
 # Load environment variables
 DISCORD_TOKEN = os.getenv('DISCORD_TOKEN', '')
-BOT_NAME = os.getenv('BOT_NAME', 'Bvm-v1')
+BOT_NAME = os.getenv('BOT_NAME', 'BVM V1')
+BOT_SLUG = re.sub(r'[^a-z0-9]+', '-', BOT_NAME.lower()).strip('-') or 'bvm-v1'  # safe for container names / logger
 PREFIX = os.getenv('PREFIX', '!')
 ENV_PREFIX = PREFIX   # default from the service file (used by `prefix reset`)
 YOUR_SERVER_IP = os.getenv('YOUR_SERVER_IP', '127.0.0.1')
@@ -127,7 +128,12 @@ VPS_USER_ROLE_ID = int(os.getenv('VPS_USER_ROLE_ID', '1210291131301101618'))
 DEFAULT_STORAGE_POOL = os.getenv('DEFAULT_STORAGE_POOL', 'default')
 BOT_VERSION = os.getenv('BOT_VERSION', '1.0-PRO')
 BOT_DEVELOPER = os.getenv('BOT_DEVELOPER', 'MineFlareX')
-BOT_IMAGE_URL = os.getenv('BOT_IMAGE_URL', 'https://raw.githubusercontent.com/mineflarex-collab/Bvm-v1bot/main/vps.png')
+BOT_FOOTER_CREDIT = f"Made by {BOT_DEVELOPER}"
+_LOGO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logo.png')
+_LOGO_REF = 'attachment://logo.png'
+# Logo: by default the bundled logo.png is attached to every message automatically (works everywhere, no hosting needed).
+# Set BOT_IMAGE_URL to a public link if you prefer a hosted image instead.
+BOT_IMAGE_URL = os.getenv('BOT_IMAGE_URL') or (_LOGO_REF if os.path.exists(_LOGO_PATH) else 'https://raw.githubusercontent.com/mineflarex-collab/Bvm-v1bot/main/vps.png')
 
 # OS Options for VPS Creation and Reinstall
 OS_OPTIONS = [
@@ -149,7 +155,7 @@ logging.basicConfig(
         logging.StreamHandler()
     ]
 )
-logger = logging.getLogger(f'{BOT_NAME.lower()}_vps_bot')
+logger = logging.getLogger(f'{BOT_SLUG}_vps_bot')
 
 # Database setup
 def get_db():
@@ -632,6 +638,114 @@ def truncate_text(text, max_length=1024):
         return text
     return text[:max_length-3] + "..."
 
+
+# ---------------------------------------------------------------------------
+#  Branding: small-caps footer ("ʙᴠᴍ ᴠ1 • ᴍᴀᴅᴇ ʙʏ ᴍɪɴᴇꜰʟᴀʀᴇx") on EVERY embed + logo everywhere
+# ---------------------------------------------------------------------------
+_SMALLCAPS = dict(zip("abcdefghijklmnopqrstuvwxyz", "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ"))
+
+def small_caps(text):
+    return "".join(_SMALLCAPS.get(c.lower(), c) for c in str(text))
+
+def brand_footer(extra=None):
+    """Footer text: BVM V1 [• extra] • Made by MineFlareX  (all in small font)."""
+    parts = [BOT_NAME]
+    if extra:
+        cleaned = str(extra)
+        for old in ("BVM BOT VPS Manager", "BVM BOT", "UnixNodes", f"{BOT_NAME} VPS Manager", BOT_NAME, "Bvm-v1"):
+            cleaned = cleaned.replace(old, "").strip(" •")
+        cleaned = re.sub(r"\s*•\s*•\s*", " • ", cleaned).strip(" •")
+        if cleaned:
+            parts.append(cleaned)
+    parts.append(BOT_FOOTER_CREDIT)
+    return truncate_text(small_caps(" • ".join(parts)), 2048)
+
+_orig_embed_init = discord.Embed.__init__
+_orig_set_footer = discord.Embed.set_footer
+
+def _embed_init(self, *args, **kwargs):
+    _orig_embed_init(self, *args, **kwargs)
+    # every embed gets the logo + footer by default (later set_thumbnail / set_footer calls still override)
+    _orig_set_footer(self, text=brand_footer(), icon_url=BOT_IMAGE_URL)
+    try:
+        self.set_thumbnail(url=BOT_IMAGE_URL)
+    except Exception:
+        pass
+
+def _set_footer(self, *, text=None, icon_url=None):
+    return _orig_set_footer(self, text=brand_footer(text), icon_url=BOT_IMAGE_URL)
+
+discord.Embed.__init__ = _embed_init
+discord.Embed.set_footer = _set_footer
+
+
+# ---------------------------------------------------------------------------
+#  Local logo: attach logo.png automatically to every message whose embeds use attachment://logo.png
+# ---------------------------------------------------------------------------
+def _embeds_use_logo(kw):
+    try:
+        embs = []
+        if kw.get('embed') is not None:
+            embs.append(kw['embed'])
+        embs.extend(kw.get('embeds') or [])
+        for e in embs:
+            if getattr(e.thumbnail, 'url', None) == _LOGO_REF or getattr(e.footer, 'icon_url', None) == _LOGO_REF:
+                return True
+    except Exception:
+        pass
+    return False
+
+def _has_logo_attachment(msg):
+    try:
+        return any(a.filename == 'logo.png' for a in (msg.attachments or []))
+    except Exception:
+        return False
+
+def _add_logo_file(kw):
+    files = list(kw.pop('files', None) or [])
+    if kw.get('file') is not None:
+        files.append(kw.pop('file'))
+    else:
+        kw.pop('file', None)
+    if not any(getattr(f, 'filename', None) == 'logo.png' for f in files):
+        files.append(discord.File(_LOGO_PATH, filename='logo.png'))
+    kw['files'] = files
+
+def _logo_wrap(orig, existing_msg=None):
+    """existing_msg(self) -> message being edited (skip re-attaching if it already carries the logo)."""
+    async def wrapper(self, *args, **kw):
+        try:
+            if BOT_IMAGE_URL == _LOGO_REF and _embeds_use_logo(kw):
+                msg = existing_msg(self) if existing_msg else None
+                if not (msg is not None and _has_logo_attachment(msg)):
+                    _add_logo_file(kw)
+        except Exception as e:
+            logger.warning(f"logo attach skipped: {e}")
+        return await orig(self, *args, **kw)
+    return wrapper
+
+def _install_logo_patches():
+    if BOT_IMAGE_URL != _LOGO_REF:
+        return
+    try:
+        import discord.abc
+        discord.abc.Messageable.send = _logo_wrap(discord.abc.Messageable.send)
+        if 'send' in vars(commands.Context):
+            commands.Context.send = _logo_wrap(commands.Context.send)
+        discord.InteractionResponse.send_message = _logo_wrap(discord.InteractionResponse.send_message)
+        discord.InteractionResponse.edit_message = _logo_wrap(
+            discord.InteractionResponse.edit_message,
+            lambda self: getattr(getattr(self, '_parent', None), 'message', None))
+        discord.Webhook.send = _logo_wrap(discord.Webhook.send)
+        discord.Interaction.edit_original_response = _logo_wrap(
+            discord.Interaction.edit_original_response, lambda self: getattr(self, 'message', None))
+        discord.Message.edit = _logo_wrap(discord.Message.edit, lambda self: self)
+        discord.WebhookMessage.edit = _logo_wrap(discord.WebhookMessage.edit, lambda self: self)
+    except Exception as e:
+        logging.getLogger('bvm').warning(f"logo patches not installed: {e}")
+
+_install_logo_patches()
+
 # Embed creation functions
 def create_embed(title, description="", color=0x1a1a1a, bot_name=None):
     display_name = bot_name or BOT_NAME
@@ -641,8 +755,7 @@ def create_embed(title, description="", color=0x1a1a1a, bot_name=None):
         color=color
     )
     embed.set_thumbnail(url=BOT_IMAGE_URL)
-    embed.set_footer(text=f"{display_name} VPS Manager v{BOT_VERSION} • {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-                     icon_url=BOT_IMAGE_URL)
+    embed.set_footer(text="")  # branded footer is applied automatically (BVM V1 • Made by MineFlareX)
     return embed
 
 def add_field(embed, name, value, inline=False):
@@ -2780,7 +2893,7 @@ async def vps_list(ctx, node_id: int = 1):
             )
             chunk_text = "\n".join(chunk)
             add_field(page_embed, "📋 **VPS List**", f"```{chunk_text}```", False)
-            page_embed.set_footer(text=f"Total: {total_vps} VPS | Powered by Your Bot")
+            page_embed.set_footer(text=f"Total: {total_vps} VPS")
             await ctx.send(embed=page_embed)
     else:
         add_field(embed, "📋 **VPS List**", "No deployments yet. Launch one! 🚀", False)
@@ -3853,7 +3966,7 @@ async def delete_vps(ctx, user: discord.Member, vps_number: int, *, reason: str 
     save_vps_data()
 
     # 4️⃣ Success embed
-    embed = create_success_embed("🌟 UnixNodes - VPS Deleted Successfully")
+    embed = create_success_embed("VPS Deleted Successfully")
     add_field(embed, "Owner", user.mention, True)
     add_field(embed, "VPS Number", f"#{vps_number}", True)
     add_field(embed, "Container", container_name, False)
@@ -4831,7 +4944,7 @@ async def resize_vps(ctx, ram: int, cpu: int, disk: int, user: discord.Member, v
 async def clone_vps(ctx, container_name: str, new_name: str = None):
     if not new_name:
         timestamp = datetime.now().strftime('%Y%m%d-%H%M%S')
-        new_name = f"{BOT_NAME.lower()}-{container_name}-clone-{timestamp}"
+        new_name = f"{BOT_SLUG}-{container_name}-clone-{timestamp}"
     node_id = find_node_id_for_container(container_name)
     await ctx.send(embed=create_info_embed("Cloning VPS", f"Cloning VPS `{container_name}` to `{new_name}`..."))
     try:
@@ -4886,7 +4999,7 @@ async def migrate_vps(ctx, container_name: str, target_node_id: int):
     await ctx.send(embed=create_info_embed("Migrating VPS", f"Migrating VPS `{container_name}` to node {target_node['name']}..."))
     try:
         await execute_lxc(container_name, f"stop {container_name}", node_id=node_id)
-        temp_name = f"{BOT_NAME.lower()}-{container_name}-temp-{int(time.time())}"
+        temp_name = f"{BOT_SLUG}-{container_name}-temp-{int(time.time())}"
         await execute_lxc(container_name, f"copy {container_name} {temp_name} -s {DEFAULT_STORAGE_POOL}", node_id=target_node_id)
         await execute_lxc(container_name, f"delete {container_name} --force", node_id=node_id)
         await execute_lxc(temp_name, f"rename {temp_name} {container_name}", node_id=target_node_id)
@@ -5975,8 +6088,10 @@ class HelpView(discord.ui.View):
         }
         color = colors.get(self.current_category, 0x1a1a1a)
        
-        title = f"📚 BVM BOT Command Help - {category_data['name']}"
-        description = f"**{category_data['name']}**\nUse the dropdown below to switch categories."
+        title = f"📚 {BOT_NAME} Command Help - {category_data['name']}"
+        description = (f"📖 **Help** — showing **{category_data['name']}** commands.\n"
+                       f"Pick a category from the dropdown below to switch.\n"
+                       f"Prefix: `{PREFIX}` • Example: `{PREFIX}help`")
        
         # Add helpful tips based on category
         tips = {
@@ -5992,7 +6107,7 @@ class HelpView(discord.ui.View):
         if self.current_category in tips:
             description += f"\n\n💡 {tips[self.current_category]}"
        
-        self.embed = create_embed(title, description, color, bot_name="BVM BOT")
+        self.embed = create_embed(title, description, color)
        
         # Add commands to embed
         command_lines = [f"**{cmd}** - {desc}" for cmd, desc in category_data["commands"]]
@@ -6948,7 +7063,9 @@ def _disk_pct_from_text(text) -> float:
     m = re.search(r'\((\d+(?:\.\d+)?)%\)', str(text or ''))
     return float(m.group(1)) if m else 0.0
 
-USAGE_ALERT_LIMIT = 95.0   # always on, fixed: CPU / RAM / disk of a VPS at or above 95% -> suspend + DM
+USAGE_ALERT_LIMIT = 95.0   # CPU / RAM / disk of a VPS at or above 95% ...
+USAGE_SUSTAIN_MINUTES = max(1, int(os.getenv('USAGE_SUSTAIN_MINUTES', '10')))   # ... for this many minutes IN A ROW -> suspend + DM (no instant suspend)
+_hot_since: Dict[str, float] = {}   # container -> time it first went (and stayed) at/above the limit
 
 async def _dm_main_admins(embed) -> int:
     sent = 0
@@ -6983,6 +7100,11 @@ async def vps_usage_alert_once():
                 logger.warning(f"Usage alert: stats failed for {vps['container_name']}: {e}")
                 return None
 
+    live = {v['container_name'] for _, v in targets}
+    for key in list(_hot_since):
+        if key not in live:
+            _hot_since.pop(key, None)
+    sustain_secs = USAGE_SUSTAIN_MINUTES * 60
     results = await asyncio.gather(*[probe(u, v) for u, v in targets])
     offenders = []   # (uid, vps, values, [hot kinds])
     for r in results:
@@ -7002,8 +7124,12 @@ async def vps_usage_alert_once():
             continue
         hot = [k for k, v in values.items() if v >= limit]
         if hot:
-            offenders.append((uid, vps, values, hot))
+            # a short spike is fine: only act when it stayed at/above the limit for USAGE_SUSTAIN_MINUTES in a row
+            since = _hot_since.setdefault(c, now)
+            if now - since >= sustain_secs:
+                offenders.append((uid, vps, values, hot))
         else:
+            _hot_since.pop(c, None)   # dropped below the limit -> timer starts again from zero
             for k in values:
                 _vps_alert_last.pop((c, k), None)
     if not offenders:
@@ -7035,19 +7161,21 @@ async def vps_usage_alert_once():
                     _vps_alert_last[(c, k)] = now
                 admin_lines.append(f"🔥 {head}{_fmt(values, hot)}\n   whitelisted - not suspended")
             continue
-        reason = "High resource usage: " + ", ".join(f"{k} {values[k]:.0f}%" for k in hot) + f" (limit {limit:.0f}%)"
+        held = max(1, int((now - _hot_since.get(c, now)) // 60))
+        reason = "High resource usage: " + ", ".join(f"{k} {values[k]:.0f}%" for k in hot) + f" (limit {limit:.0f}%) for {held}+ min"
         logger.warning(f"Auto-suspending {c}: {reason}")
         ok = await suspend_vps_record(vps, reason, "Auto Usage Guard")
+        _hot_since.pop(c, None)
         if not ok:
             admin_lines.append(f"⚠️ {head}{_fmt(values, hot)}\n   auto-suspend FAILED - suspend it manually")
             continue
         embed = create_error_embed("🚨 VPS Suspended - High Usage",
-            f"Your VPS `{c}` was **automatically suspended** because it reached **{', '.join(f'{k} {values[k]:.0f}%' for k in hot)}** "
-            f"(limit {limit:.0f}%).\nContact the administrator.")
+            f"Your VPS `{c}` was **automatically suspended** because it stayed at **{', '.join(f'{k} {values[k]:.0f}%' for k in hot)}** "
+            f"(limit {limit:.0f}%) for {held}+ minutes.\nContact the administrator.")
         delivered = await _dm_user(uid, embed)
         admin_lines.append(f"🚨 {head}{_fmt(values, hot)}\n   ✅ suspended" + ("" if delivered else " • ⚠️ owner DM failed"))
     if admin_lines:
-        await _dm_main_admins(create_warning_embed(f"🚨 High VPS Usage (>= {limit:.0f}%)",
+        await _dm_main_admins(create_warning_embed(f"🚨 High VPS Usage (>= {limit:.0f}% for {USAGE_SUSTAIN_MINUTES}+ min)",
             "\n".join(admin_lines)[:3600] + f"\n\nUnsuspend: `{PREFIX}unsuspend-vps <container>` • whitelist: `{PREFIX}whitelist-vps <container> add`"))
         logger.warning(f"Usage guard: {len(admin_lines)} VPS handled - DM sent to main admins")
 

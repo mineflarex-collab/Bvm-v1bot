@@ -121,6 +121,7 @@ update_bot() {
     prepare_host_modules 2>/dev/null || true
     step "Installing new bot.py..."
     cp "$SCRIPT_DIR/bot.py" "$INSTALL_DIR/bot.py"
+    [ -f "$SCRIPT_DIR/logo.png" ] && cp "$SCRIPT_DIR/logo.png" "$INSTALL_DIR/logo.png"
 
     step "Restarting bot service..."
     systemctl daemon-reload
@@ -207,6 +208,7 @@ deploy_bot() {
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     if [ -f "$SCRIPT_DIR/bot.py" ]; then
         cp "$SCRIPT_DIR/bot.py" /root/bot.py
+        [ -f "$SCRIPT_DIR/logo.png" ] && cp "$SCRIPT_DIR/logo.png" /root/logo.png
     else
         err "bot.py not found next to install.sh. Place it in the same folder and re-run."
         exit 1
@@ -240,7 +242,7 @@ RestartSec=5
 Environment=PYTHONUNBUFFERED=1
 Environment=DISCORD_TOKEN=${DISCORD_TOKEN}
 Environment=MAIN_ADMIN_ID=${MAIN_ADMIN_ID}
-Environment=BOT_NAME=Bvm-v1
+Environment="BOT_NAME=BVM V1"
 
 [Install]
 WantedBy=multi-user.target

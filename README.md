@@ -60,7 +60,7 @@ Key variables:
 |---|---|---|
 | `DISCORD_TOKEN` | Your bot's token | — (required) |
 | `MAIN_ADMIN_ID` | Your Discord user ID. Supports **multiple IDs**, comma-separated (e.g. `id1,id2,id3`) | — (required) |
-| `BOT_NAME` | Display name used in embeds | `Bvm-v1` |
+| `BOT_NAME` | Display name used in embeds | `BVM V1` |
 | `PREFIX` | Command prefix | `!` |
 | `VPS_USER_ROLE_ID` | Role ID granted to VPS owners | — |
 | `DEFAULT_STORAGE_POOL` | LXD storage pool name | `default` |
@@ -182,3 +182,6 @@ Each VPS has its own random port (20000-50000) and its own random 24-character r
 - **Open the port range 20000-50000 (TCP) in your provider's firewall / security group** (and `ufw allow 20000:50000/tcp` if ufw is on), otherwise nobody can connect.
 - Existing VPS: run `!fix-vps <container>` (or `!fix-vps all`), or press Manage -> Reconnect Tunnel. The VPS then switches from Pinggy to the direct IPv4 address; the root password stays the same (change it in Manage -> Change Password).
 - On remote nodes the node's own address (from the node URL) is shown instead of the bot server's IP.
+
+## Logo
+`logo.png` is attached automatically to every bot message (shown top-right like the SVM bot) and used as footer icon - no hosting needed. Keep `logo.png` next to `bot.py`. To use a hosted image instead, set `BOT_IMAGE_URL`.
