@@ -592,18 +592,23 @@ async def get_pinggy_access(container: str, node_id: int) -> Optional[str]:
     return await establish_pinggy_tunnel(container, node_id, ipv4=await node_has_ipv4(node_id))
 
 async def establish_ssh_access(container: str, node_id: int, owner_id) -> Optional[str]:
-    """SSH access is always given through the Pinggy tunnel (normal Pinggy hostname, no server IP / port forward,
-    so no firewall ports are needed). IPv4 node -> the VPS is IPv4 inside; no IPv4 -> non-IPv4. Returns 'host:port' or None."""
-    # 1) direct: server IPv4 + random port -> VPS:22 (instant, no external service needed)
+    """SSH access is ALWAYS given through the Pinggy tunnel (normal Pinggy hostname:port, e.g. xxxx.a.free.pinggy.link:12345).
+    The old direct 'server IP + random port' address is no longer handed out. Returns 'host:port' or None.
+    On an IPv4 node the tunnel is tried over IPv4 first, then (if that fails) the default route is used."""
+    ipv4 = False
     try:
-        if await node_has_ipv4(node_id):
-            direct = await ensure_ssh_forward(container, node_id, owner_id)
-            if direct:
-                return direct
+        ipv4 = await node_has_ipv4(node_id)
     except Exception as e:
-        logger.warning(f"Direct SSH forward failed for {container}: {e}")
-    # 2) fallback: Pinggy tunnel
-    return await get_pinggy_access(container, node_id)
+        logger.warning(f"node_has_ipv4 failed for node {node_id}: {e}")
+    address = await establish_pinggy_tunnel(container, node_id, ipv4=ipv4)
+    if not address and ipv4:
+        logger.warning(f"Pinggy over IPv4 failed for {container}, retrying without -4")
+        address = await establish_pinggy_tunnel(container, node_id, ipv4=False)
+    if not address:
+        net_problem = await ensure_vps_internet(container, node_id)
+        if net_problem:
+            logger.error(f"Pinggy: {container}: {net_problem}")
+    return address
 
 def find_node_id_for_container(container_name: str) -> int:
     conn = get_db()
@@ -1143,12 +1148,18 @@ def parse_pinggy_address(log_text: str) -> Optional[str]:
     """Extracts host:port from Pinggy's tcp:// forwarding line, stripping the tcp:// prefix."""
     if not log_text:
         return None
+    log_text = re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', log_text)   # drop ANSI colour / QR escape codes
     match = re.search(r'tcp://([\w\.\-]+):(\d+)', log_text, re.IGNORECASE)
     if match:
         return f"{match.group(1)}:{match.group(2)}"
     return None
 
-async def establish_pinggy_tunnel(container_name: str, node_id: int, retries: int = 4, wait_seconds: int = 5, ipv4: bool = False) -> Optional[str]:
+async def pinggy_alive(container_name: str, node_id: int) -> bool:
+    """True if the Pinggy ssh process is still running inside the VPS (free Pinggy tunnels also expire after ~60 min)."""
+    ok, out = await _lxc_sh(container_name, node_id, "pgrep -f '[f]ree.pinggy.io' >/dev/null 2>&1 && echo alive || echo dead", timeout=20)
+    return bool(ok and "alive" in out)
+
+async def establish_pinggy_tunnel(container_name: str, node_id: int, retries: int = 6, wait_seconds: int = 5, ipv4: bool = False) -> Optional[str]:
     """
     Runs 'ssh -p 443 -R0:localhost:22 qr+tcp@free.pinggy.io' inside the container
     (equivalent to: lxc exec <container> -- bash, then running that ssh command and
@@ -1170,7 +1181,7 @@ async def establish_pinggy_tunnel(container_name: str, node_id: int, retries: in
     try:
         await execute_lxc(
             container_name,
-            f"exec {container_name} -- bash -c \"pkill -f 'free.pinggy.io' >/dev/null 2>&1; rm -f {PINGGY_LOG_PATH}\"",
+            f"exec {container_name} -- bash -c \"pkill -f '[f]ree.pinggy.io' >/dev/null 2>&1; sleep 1; rm -f {PINGGY_LOG_PATH}; true\"",
             node_id=node_id
         )
     except Exception:
@@ -1219,36 +1230,39 @@ def parse_sshx_link(log_text: str) -> Optional[str]:
     """Extracts the https://sshx.io/s/<id>#<key> link from sshx output (ANSI codes ignored)."""
     if not log_text:
         return None
+    log_text = re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', log_text)
     match = re.search(r'https://sshx\.io/s/[A-Za-z0-9_\-]+#[A-Za-z0-9_\-]+', log_text)
     return match.group(0) if match else None
 
-async def establish_sshx_session(container_name: str, node_id: int, retries: int = 6, wait_seconds: int = 4) -> Optional[str]:
-    """Installs sshx inside the container if needed, starts it as a persistent
-    background process and returns the web terminal link (or None on failure)."""
-    try:
-        await execute_lxc(
-            container_name,
-            f"exec {container_name} -- bash -c \"command -v sshx >/dev/null || (command -v curl >/dev/null || (DEBIAN_FRONTEND=noninteractive apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates); curl -sSf https://sshx.io/get | sh)\"",
-            node_id=node_id, timeout=240
-        )
-    except Exception as e:
-        logger.error(f"SSHX: install failed in {container_name}: {e}")
+async def establish_sshx_session(container_name: str, node_id: int, retries: int = 8, wait_seconds: int = 4) -> Optional[str]:
+    """Always opens a NEW sshx terminal (own log file, older sessions are left running) and returns its link.
+    Works with or without any SSH / Pinggy tunnel - it only needs the VPS to be running and have internet."""
+    install_cmd = (f"exec {container_name} -- bash -c \"command -v sshx >/dev/null || (command -v curl >/dev/null || "
+                   "(DEBIAN_FRONTEND=noninteractive apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates); "
+                   "curl -sSf https://sshx.io/get | sh)\"")
+    installed = False
+    for attempt in range(2):
+        try:
+            await execute_lxc(container_name, install_cmd, node_id=node_id, timeout=240)
+            installed = True
+            break
+        except Exception as e:
+            logger.error(f"SSHX: install failed in {container_name} (try {attempt + 1}): {e}")
+            if attempt == 0:
+                try:
+                    await ensure_vps_internet(container_name, node_id)   # repairs broken DNS, then retry once
+                except Exception:
+                    pass
+    if not installed:
         return None
 
-    # Stop any previous sshx session and clear the log
+    log_path = f"/root/.sshx_session_{int(time.time())}.log"
     try:
+        # keep only the 5 newest old logs, start a brand-new sshx process (previous terminals stay alive)
         await execute_lxc(
             container_name,
-            f"exec {container_name} -- bash -c \"pkill -x sshx >/dev/null 2>&1; rm -f {SSHX_LOG_PATH}; true\"",
-            node_id=node_id
-        )
-    except Exception:
-        pass
-
-    try:
-        await execute_lxc(
-            container_name,
-            f"exec {container_name} -- bash -c \"setsid nohup sshx > {SSHX_LOG_PATH} 2>&1 < /dev/null & disown\"",
+            f"exec {container_name} -- bash -c \"ls -1t /root/.sshx_session_*.log 2>/dev/null | tail -n +6 | xargs -r rm -f; "
+            f"setsid nohup sshx > {log_path} 2>&1 < /dev/null & disown\"",
             node_id=node_id
         )
     except Exception as e:
@@ -1258,7 +1272,7 @@ async def establish_sshx_session(container_name: str, node_id: int, retries: int
     for _ in range(retries):
         await asyncio.sleep(wait_seconds)
         try:
-            log_output = await execute_lxc(container_name, f"exec {container_name} -- cat {SSHX_LOG_PATH}", node_id=node_id)
+            log_output = await execute_lxc(container_name, f"exec {container_name} -- cat {log_path}", node_id=node_id)
         except Exception:
             log_output = ""
         link = parse_sshx_link(log_output if isinstance(log_output, str) else "")
@@ -1369,11 +1383,17 @@ async def establish_tailscale_login(container_name: str, node_id: int, retries: 
     ip = await get_tailscale_ip(container_name, node_id)
     if ip:
         return None, ip, ""
-    await _lxc_sh(container_name, node_id, f"pkill -x tailscale >/dev/null 2>&1; rm -f {TAILSCALE_LOG_PATH}; true", timeout=30)
-    ok, out = await _lxc_sh(
-        container_name, node_id,
-        f"setsid nohup tailscale up --accept-dns=false > {TAILSCALE_LOG_PATH} 2>&1 < /dev/null & disown",
-        timeout=30)
+    up_script = f"""
+S=''
+[ -c /dev/net/tun ] || S='--ssh'
+pkill -x tailscale >/dev/null 2>&1
+rm -f {TAILSCALE_LOG_PATH}
+setsid nohup tailscale up --accept-dns=false $S > {TAILSCALE_LOG_PATH} 2>&1 < /dev/null &
+sleep 1
+echo started
+"""
+    rc, out = await _lxc_script(container_name, node_id, up_script, timeout=30)
+    ok = (rc == 0)
     if not ok:
         logger.error(f"Tailscale: `tailscale up` failed to start in {container_name}: {out}")
         return None, None, f"tailscale up failed: {out}"
@@ -2808,12 +2828,36 @@ class ManageView(discord.ui.View):
                 return
             await interaction.followup.send(embed=create_info_embed("🌐 SSHX", "Setting up SSHX web terminal, this can take up to 40 seconds..."), ephemeral=True)
             try:
-                sshx_link = await establish_sshx_session(container_name, node_id)
                 pinggy_address = target_vps.get('pinggy_address')
-                if not sshx_link and not pinggy_address:
+
+                async def _refresh_tunnel():
+                    # tunnel missing / dead / old direct "IP:port" address -> try a fresh Pinggy tunnel (never blocks SSHX)
+                    try:
+                        if (not pinggy_address) or ('pinggy' not in pinggy_address) or not await pinggy_alive(container_name, node_id):
+                            return await establish_ssh_access(container_name, node_id, self.owner_id)
+                    except Exception as e:
+                        logger.warning(f"SSHX: tunnel refresh failed for {container_name}: {e}")
+                    return None
+
+                async def _new_terminal():
+                    try:
+                        link = await establish_sshx_session(container_name, node_id)
+                        if not link:   # one more try
+                            link = await establish_sshx_session(container_name, node_id)
+                        return link
+                    except Exception as e:
+                        logger.error(f"SSHX: session failed for {container_name}: {e}")
+                        return None
+
+                new_address, sshx_link = await asyncio.gather(_refresh_tunnel(), _new_terminal())
+                if new_address:
+                    pinggy_address = new_address
+                    target_vps['pinggy_address'] = new_address
+                    save_vps_data()
+                if not sshx_link:
                     net_problem = await ensure_vps_internet(container_name, node_id)
                     extra = f"\n\n⚠️ **Reason:** {net_problem}" if net_problem else ""
-                    await interaction.followup.send(embed=create_error_embed("SSHX Failed", "Could not create an SSHX link and there is no SSH tunnel. Make sure the VPS is running and try again." + extra), ephemeral=True)
+                    await interaction.followup.send(embed=create_error_embed("SSHX Failed", "Could not open a new SSHX terminal. Make sure the VPS is running and has internet, then press 🌐 SSHX again." + extra), ephemeral=True)
                     return
                 dm_embed = create_success_embed("🌐 SSH + SSHX Access", f"Access details for VPS `{container_name}`")
                 if pinggy_address:
