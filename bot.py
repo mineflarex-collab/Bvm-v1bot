@@ -584,7 +584,8 @@ async def ensure_ssh_forward(container: str, node_id: int, owner_id) -> Optional
         host_port = await create_port_forward(str(owner_id), container, 22, node_id, internal=True)
         if not host_port:
             return None
-    return f"{node_public_host(node_id)}:{host_port}"
+    host = await asyncio.to_thread(node_public_host, node_id)
+    return f"{host}:{host_port}"
 
 async def get_pinggy_access(container: str, node_id: int) -> Optional[str]:
     """Normal Pinggy hostname:port. On a node with public IPv4 the VPS tunnels over IPv4 (ssh -4), so the VPS is IPv4."""
@@ -593,6 +594,15 @@ async def get_pinggy_access(container: str, node_id: int) -> Optional[str]:
 async def establish_ssh_access(container: str, node_id: int, owner_id) -> Optional[str]:
     """SSH access is always given through the Pinggy tunnel (normal Pinggy hostname, no server IP / port forward,
     so no firewall ports are needed). IPv4 node -> the VPS is IPv4 inside; no IPv4 -> non-IPv4. Returns 'host:port' or None."""
+    # 1) direct: server IPv4 + random port -> VPS:22 (instant, no external service needed)
+    try:
+        if await node_has_ipv4(node_id):
+            direct = await ensure_ssh_forward(container, node_id, owner_id)
+            if direct:
+                return direct
+    except Exception as e:
+        logger.warning(f"Direct SSH forward failed for {container}: {e}")
+    # 2) fallback: Pinggy tunnel
     return await get_pinggy_access(container, node_id)
 
 def find_node_id_for_container(container_name: str) -> int:
@@ -868,7 +878,7 @@ async def execute_lxc(container_name: str, command: str, timeout=120, node_id: O
         data = {"command": full_command}
         params = {"api_key": node["api_key"]}
         try:
-            response = requests.post(url, json=data, params=params, timeout=timeout)
+            response = await asyncio.to_thread(requests.post, url, json=data, params=params, timeout=timeout)
             
             # Try to get detailed error information
             try:
@@ -1281,6 +1291,65 @@ async def get_tailscale_ip(container_name: str, node_id: int) -> Optional[str]:
     out = (out or "").strip()
     return out if ok and re.fullmatch(r'\d+\.\d+\.\d+\.\d+', out) else None
 
+async def _lxc_script(container_name: str, node_id: int, script: str, timeout: int = 120):
+    """Runs a multi-line script inside the VPS (sent base64 encoded, so quotes/$ never break). stderr is merged into the
+    output. Returns (exit_code, output)."""
+    import base64 as _b64
+    payload = _b64.b64encode(script.encode()).decode()
+    cmd = f"( echo {payload} | base64 -d | bash ) 2>&1; echo __RC__$?"
+    ok, out = await _lxc_sh(container_name, node_id, cmd, timeout=timeout)
+    out = out or ""
+    m = re.search(r'__RC__(\d+)\s*$', out)
+    if not m:
+        return 1, out
+    return int(m.group(1)), out[:m.start()].strip()
+
+_TAILSCALE_INSTALL_SCRIPT = r"""
+export DEBIAN_FRONTEND=noninteractive
+command -v tailscale >/dev/null 2>&1 && command -v tailscaled >/dev/null 2>&1 && { echo 'already installed'; exit 0; }
+# a fresh VPS may still be running apt/cloud-init: wait up to 90s for it
+for i in $(seq 1 45); do
+  pgrep -x 'apt|apt-get|dpkg|unattended-upgr|cloud-init' >/dev/null 2>&1 || break
+  sleep 2
+done
+command -v curl >/dev/null 2>&1 || { apt-get update -y; apt-get install -y curl ca-certificates; }
+command -v curl >/dev/null 2>&1 || { echo 'ERROR: curl could not be installed'; exit 1; }
+# method 1: official installer (downloaded first - a failed download must not look like success)
+if curl -fsSL --max-time 60 https://tailscale.com/install.sh -o /tmp/ts-install.sh; then
+  sh /tmp/ts-install.sh || echo 'official installer failed, trying static binary...'
+else
+  echo 'could not download tailscale.com/install.sh, trying static binary...'
+fi
+if command -v tailscale >/dev/null 2>&1 && command -v tailscaled >/dev/null 2>&1; then echo 'installed (official)'; exit 0; fi
+# method 2: static binaries
+case "$(uname -m)" in x86_64) a=amd64;; aarch64|arm64) a=arm64;; armv7l|armv6l) a=arm;; i?86) a=386;; *) echo "ERROR: unsupported arch $(uname -m)"; exit 1;; esac
+f=$(curl -fsSL --max-time 60 'https://pkgs.tailscale.com/stable/?mode=json' | grep -o "tailscale_[0-9.]*_${a}.tgz" | head -1)
+[ -n "$f" ] || { echo 'ERROR: could not find the static tailscale package name'; exit 1; }
+cd /tmp && curl -fsSL --max-time 240 "https://pkgs.tailscale.com/stable/$f" -o ts.tgz || { echo 'ERROR: static download failed'; exit 1; }
+tar xzf ts.tgz || { echo 'ERROR: extract failed'; exit 1; }
+d="/tmp/${f%.tgz}"
+install -m 0755 "$d/tailscale" /usr/local/bin/tailscale && install -m 0755 "$d/tailscaled" /usr/local/bin/tailscaled || { echo 'ERROR: copy failed'; exit 1; }
+ln -sf /usr/local/bin/tailscale /usr/bin/tailscale; ln -sf /usr/local/bin/tailscaled /usr/sbin/tailscaled
+command -v tailscale >/dev/null 2>&1 && echo 'installed (static)' && exit 0
+echo 'ERROR: tailscale still not found after install'; exit 1
+"""
+
+_TAILSCALE_DAEMON_SCRIPT = r"""
+mkdir -p /var/lib/tailscale /var/run/tailscale
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && [ -f /lib/systemd/system/tailscaled.service -o -f /usr/lib/systemd/system/tailscaled.service ]; then
+  systemctl enable --now tailscaled 2>&1 || true
+  sleep 2
+fi
+if ! pgrep -x tailscaled >/dev/null 2>&1; then
+  flag=''
+  [ -c /dev/net/tun ] || flag='--tun=userspace-networking'
+  setsid nohup tailscaled $flag > /var/log/tailscaled.log 2>&1 < /dev/null &
+  sleep 3
+fi
+for i in 1 2 3 4 5 6 7 8; do [ -S /var/run/tailscale/tailscaled.sock ] && break; sleep 1; done
+pgrep -x tailscaled >/dev/null 2>&1 && echo 'daemon running' || { echo 'ERROR: tailscaled is not running'; tail -n 15 /var/log/tailscaled.log 2>/dev/null; exit 1; }
+"""
+
 async def establish_tailscale_login(container_name: str, node_id: int, retries: int = 8, wait_seconds: int = 3):
     """Installs Tailscale (if needed), starts tailscaled and `tailscale up`.
     Returns (login_link, ip, error). ip is set (and link None) if the VPS is already logged in.
@@ -1289,30 +1358,21 @@ async def establish_tailscale_login(container_name: str, node_id: int, retries: 
     if net_problem:
         logger.error(f"Tailscale: {container_name}: {net_problem}")
         return None, None, net_problem
-    ok, out = await _lxc_sh(
-        container_name, node_id,
-        "command -v curl >/dev/null 2>&1 || (DEBIAN_FRONTEND=noninteractive apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates)",
-        timeout=240)
-    ok, out = await _lxc_sh(
-        container_name, node_id,
-        "command -v tailscale >/dev/null 2>&1 || curl -fsSL https://tailscale.com/install.sh | sh",
-        timeout=300)
-    if not ok:
+    rc, out = await _lxc_script(container_name, node_id, _TAILSCALE_INSTALL_SCRIPT, timeout=420)
+    if rc != 0:
         logger.error(f"Tailscale: install failed in {container_name}: {out}")
-        return None, None, f"Install failed: {out}"
-    # make sure the daemon runs (systemd first, plain background process as fallback)
-    await _lxc_sh(
-        container_name, node_id,
-        "systemctl enable --now tailscaled 2>/dev/null || true; sleep 2; "
-        "pgrep -x tailscaled >/dev/null || (setsid nohup tailscaled > /var/log/tailscaled.log 2>&1 < /dev/null & disown); sleep 2",
-        timeout=60)
+        return None, None, f"Install failed:\n{out[-900:]}"
+    rc, out = await _lxc_script(container_name, node_id, _TAILSCALE_DAEMON_SCRIPT, timeout=90)
+    if rc != 0:
+        logger.error(f"Tailscale: daemon failed in {container_name}: {out}")
+        return None, None, f"tailscaled did not start:\n{out[-900:]}"
     ip = await get_tailscale_ip(container_name, node_id)
     if ip:
         return None, ip, ""
     await _lxc_sh(container_name, node_id, f"pkill -x tailscale >/dev/null 2>&1; rm -f {TAILSCALE_LOG_PATH}; true", timeout=30)
     ok, out = await _lxc_sh(
         container_name, node_id,
-        f"setsid nohup tailscale up > {TAILSCALE_LOG_PATH} 2>&1 < /dev/null & disown",
+        f"setsid nohup tailscale up --accept-dns=false > {TAILSCALE_LOG_PATH} 2>&1 < /dev/null & disown",
         timeout=30)
     if not ok:
         logger.error(f"Tailscale: `tailscale up` failed to start in {container_name}: {out}")
@@ -1326,7 +1386,8 @@ async def establish_tailscale_login(container_name: str, node_id: int, retries: 
             return link, None, ""
         last_log = (log_output or "").strip() if ok else f"could not read log: {log_output}"
     logger.warning(f"Tailscale: no login link for {container_name} after {retries} attempts")
-    return None, None, f"No login link found. tailscale up output:\n{last_log or '(empty)'}"
+    _, dlog = await _lxc_sh(container_name, node_id, "tail -n 8 /var/log/tailscaled.log 2>/dev/null", timeout=20)
+    return None, None, f"No login link found. tailscale up output:\n{last_log or '(empty)'}\ntailscaled log:\n{(dlog or '(empty)')[-500:]}"
 
 class TailscalePasswordModal(discord.ui.Modal, title="Tailscale VPS - Root Password"):
     password_input = discord.ui.TextInput(
@@ -1669,28 +1730,73 @@ monitor_thread = threading.Thread(target=resource_monitor, daemon=True)
 monitor_thread.start()
 
 # Container stats with multi-node
+_STATS_SCRIPT = r"""
+rc() { awk '/^cpu /{t=0; for(i=2;i<=NF;i++)t+=$i; print t, $5+$6}' /proc/stat; }
+set -- $(rc); t1=$1; i1=$2; sleep 0.3; set -- $(rc); t2=$1; i2=$2
+echo "CPU $t1 $i1 $t2 $i2"
+echo "MEM $(free -m | awk '/^Mem:/{print $2, $3}')"
+echo "DISK $(df -h / | tail -1 | awk '{print $(NF-4), $(NF-3), $(NF-1)}')"
+echo "UP $(uptime)"
+"""
+
+async def _run_local(*args, timeout=15):
+    proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return ""
+    return stdout.decode(errors='replace')
+
 async def get_container_stats(container_name: str, node_id: Optional[int] = None) -> Dict:
+    """Fast stats: container status and ONE combined `lxc exec` (cpu/ram/disk/uptime) run in parallel (~0.5s instead of ~5s)."""
     if node_id is None:
         node_id = find_node_id_for_container(container_name)
     node = get_node(node_id)
+    empty = {"status": "unknown", "cpu": 0.0, "ram": {"used": 0, "total": 0, "pct": 0.0}, "disk": "Unknown", "uptime": "Unknown"}
     if node['is_local']:
-        status = await get_container_status_local(container_name)
-        cpu = await get_container_cpu_pct_local(container_name)
-        ram = await get_container_ram_local(container_name)
-        disk = await get_container_disk_local(container_name)
-        uptime = await get_container_uptime_local(container_name)
-        return {"status": status, "cpu": cpu, "ram": ram, "disk": disk, "uptime": uptime}
+        status_out, stats_out = await asyncio.gather(
+            _run_local("lxc", "list", f"^{container_name}$", "-c", "s", "--format", "csv"),
+            _run_local("lxc", "exec", container_name, "--", "sh", "-c", _STATS_SCRIPT),
+            return_exceptions=True)
+        status = (status_out.strip().lower() if isinstance(status_out, str) and status_out.strip() else "unknown")
+        result = dict(empty)
+        result["status"] = status
+        if not isinstance(stats_out, str):
+            return result
+        try:
+            for line in stats_out.splitlines():
+                parts = line.split()
+                if not parts:
+                    continue
+                if parts[0] == "CPU" and len(parts) >= 5:
+                    t1, i1, t2, i2 = [float(x) for x in parts[1:5]]
+                    dt = t2 - t1
+                    result["cpu"] = max(0.0, min(100.0, (1.0 - (i2 - i1) / dt) * 100.0)) if dt > 0 else 0.0
+                elif parts[0] == "MEM" and len(parts) >= 3:
+                    total, used = int(parts[1]), int(parts[2])
+                    result["ram"] = {"used": used, "total": total, "pct": (used / total * 100) if total > 0 else 0.0}
+                elif parts[0] == "DISK" and len(parts) >= 4:
+                    result["disk"] = f"{parts[2]}/{parts[1]} ({parts[3]})"
+                elif parts[0] == "UP":
+                    result["uptime"] = line[3:].strip() or "Unknown"
+        except Exception as e:
+            logger.error(f"Error parsing stats for {container_name}: {e}")
+        return result
     else:
         url = f"{node['url']}/api/get_container_stats"
         data = {"container": container_name}
         params = {"api_key": node["api_key"]}
         try:
-            response = requests.post(url, json=data, params=params)
+            response = await asyncio.to_thread(requests.post, url, json=data, params=params, timeout=20)
             response.raise_for_status()
             return response.json()
         except Exception as e:
             logger.error(f"Failed to get container stats from node {node['name']}: {e}")
-            return {"status": "unknown", "cpu": 0.0, "ram": {"used": 0, "total": 0, "pct": 0.0}, "disk": "Unknown", "uptime": "Unknown"}
+            return empty
 
 async def get_container_status_local(container_name: str):
     try:
@@ -2299,6 +2405,58 @@ class ReinstallOSSelectView(discord.ui.View):
             await interaction.followup.send(embed=error_embed, ephemeral=True)
             self.stop()
 
+class ConsoleModal(discord.ui.Modal, title="VPS Console"):
+    """Runs one command inside the VPS (lxc exec) - no SSH needed. Only the VPS owner can use it."""
+    command_input = discord.ui.TextInput(
+        label="Command (runs as root, max 50s)",
+        style=discord.TextStyle.paragraph,
+        placeholder="e.g. apt update && apt install -y htop   |   ls -la   |   free -m",
+        min_length=1, max_length=1500)
+
+    def __init__(self, container_name: str, node_id: int, owner_id: str):
+        super().__init__()
+        self.container_name = container_name
+        self.node_id = node_id
+        self.owner_id = str(owner_id)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if str(interaction.user.id) != self.owner_id:
+            await interaction.response.send_message(embed=create_error_embed("Access Denied", "Only the owner of this VPS can use the console."), ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        cmd = str(self.command_input.value).strip()
+        try:
+            status = await get_container_status(self.container_name, self.node_id)
+            if status != 'running':
+                await interaction.followup.send(embed=create_error_embed("VPS Not Running", "Start the VPS first, then use the console."), ephemeral=True)
+                return
+            import base64 as _b64
+            b64 = _b64.b64encode(cmd.encode()).decode()
+            script = (
+                "cd /root 2>/dev/null\n"
+                f"echo {b64} | base64 -d > /tmp/.bvm_console.sh\n"
+                "timeout 50 bash /tmp/.bvm_console.sh < /dev/null\n"
+                "rc=$?\n"
+                "[ $rc -eq 124 ] && echo '[timed out after 50s - the command was stopped]'\n"
+                "rm -f /tmp/.bvm_console.sh\n"
+                "exit $rc\n")
+            rc, out = await _lxc_script(self.container_name, self.node_id, script, timeout=70)
+            logger.info(f"Console: user {interaction.user.id} ran a command in {self.container_name} (exit {rc})")
+            out = (out or "").replace("```", "` ` `")
+            if not out:
+                out = "(no output)"
+            if len(out) > 3000:
+                out = "... (cut, showing the last part)\n" + out[-3000:]
+            shown_cmd = cmd if len(cmd) <= 300 else cmd[:300] + " ..."
+            shown_cmd = shown_cmd.replace("```", "` ` `")
+            ok = (rc == 0)
+            embed = (create_success_embed if ok else create_error_embed)(
+                "🖥️ Console" + ("" if ok else f" - exit code {rc}"),
+                f"VPS `{self.container_name}`\n**⌨️ Command**\n```bash\n{shown_cmd}\n```\n**📜 Output**\n```\n{out}\n```")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        except Exception as e:
+            await interaction.followup.send(embed=create_error_embed("Console Error", f"```{str(e)[-1500:]}```"), ephemeral=True)
+
 class ManageView(discord.ui.View):
     def __init__(self, user_id, vps_list, is_shared=False, owner_id=None, is_admin=False, actual_index: Optional[int] = None):
         super().__init__(timeout=300)
@@ -2427,6 +2585,9 @@ class ManageView(discord.ui.View):
             reconnect_button = discord.ui.Button(label="🔌 Reconnect Tunnel", style=discord.ButtonStyle.primary)
             reconnect_button.callback = lambda inter: self.action_callback(inter, 'reconnect_tunnel')
             self.add_item(reconnect_button)
+            console_button = discord.ui.Button(label="🖥️ Console", style=discord.ButtonStyle.success)
+            console_button.callback = lambda inter: self.action_callback(inter, 'console')
+            self.add_item(console_button)
 
     async def select_vps(self, interaction: discord.Interaction):
         if str(interaction.user.id) != self.user_id:
@@ -2462,6 +2623,13 @@ class ManageView(discord.ui.View):
             return
         container_name = target_vps["container_name"]
         node_id = target_vps['node_id']
+        if action == 'console':
+            # owner only: admins managing someone else's VPS and shared users cannot use it
+            if self.is_shared or str(interaction.user.id) != str(self.owner_id):
+                await interaction.response.send_message(embed=create_error_embed("Access Denied", "Only the owner of this VPS can use the console."), ephemeral=True)
+                return
+            await interaction.response.send_modal(ConsoleModal(container_name, node_id, self.owner_id))
+            return
         if action == 'stats':
             stats = await get_container_stats(container_name, node_id)
             stats_embed = create_info_embed("📈 Live Statistics", f"Real-time stats for `{container_name}`")
